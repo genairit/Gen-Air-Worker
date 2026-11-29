@@ -2,16 +2,14 @@ import type {
   IQuotationPdfLine,
   IQuotationPdfParty,
   IQuotationPdfResult,
+  IQuotationPdfSection,
   IQuotationPdfPayload,
 } from '../interfaces/quotation-pdf.interface.js';
 
 import { join } from 'node:path';
-import puppeteer from 'puppeteer-core';
 import { readFile } from 'node:fs/promises';
-import { JobError } from '../errors/job.error.js';
-import { TIME } from '../constants/time.constant.js';
-import { TypedLogger } from '../logger/logger.service.js';
-import { JOB_ERROR, WORKER } from '../constants/worker.constant.js';
+import { formatQuantity } from '../utilities/format-quantity.utility.js';
+import { renderPdfDocument } from '../utilities/render-pdf-document.utility.js';
 import { validateQuotationPdfPayload } from '../utilities/quotation-pdf.utility.js';
 
 const escapeHtml = (value: string): string =>
@@ -58,7 +56,7 @@ const companyDetails = (payload: IQuotationPdfPayload): string =>
 const row = (line: IQuotationPdfLine): string => `
   <tr><td><bdi>${text(line.sku)}</bdi></td><td>${text(line.description)}</td>
   <td><bdi>${line.capacityBtu === null ? '' : `${line.capacityBtu.toLocaleString('en-US')} BTU`}</bdi></td>
-  <td><bdi>${text(line.quantity)} ${text(line.unit)}</bdi></td>
+  <td><bdi>${text(formatQuantity(line.quantity))} ${text(line.unit)}</bdi></td>
   <td><bdi>${text(line.unitPrice)} ₪</bdi></td><td><bdi>${text(line.totalPrice)} ₪</bdi></td></tr>`;
 
 const terms = (title: string, paragraphs: string[]): string =>
@@ -66,13 +64,34 @@ const terms = (title: string, paragraphs: string[]): string =>
     ? ''
     : `<section class="term"><h2>${title}</h2>${paragraphs.map((paragraph) => `<p>${text(paragraph)}</p>`).join('')}</section>`;
 
-const renderSections = (payload: IQuotationPdfPayload): string =>
-  payload.sections
-    .map(
-      (section) => `
-    <tr class="section-row"><td colspan="6">${text([section.brand, section.title].filter(Boolean).join(' · '))}</td></tr>
-    ${section.lines.map(row).join('')}`,
-    )
+const groupHeading = (
+  label: string,
+  level: 'floor' | 'company' | 'system',
+): string =>
+  `<tr class="section-row ${level}"><td colspan="6">${text(label)}</td></tr>`;
+
+export const renderQuotationSections = (
+  sections: IQuotationPdfSection[],
+): string =>
+  sections
+    .map((section, index) => {
+      const previous = sections[index - 1];
+      const startsFloor =
+        (previous?.floorId ?? null) !== (section.floorId ?? null);
+      const startsCompany =
+        startsFloor || !previous || section.brand !== previous.brand;
+      const title = section.title.trim();
+      return [
+        startsFloor && section.floorName
+          ? groupHeading(section.floorName, 'floor')
+          : '',
+        startsCompany ? groupHeading(section.brand ?? 'כללי', 'company') : '',
+        title && (section.brand || title !== 'כללי')
+          ? groupHeading(title, 'system')
+          : '',
+        ...section.lines.map(row),
+      ].join('');
+    })
     .join('');
 
 const renderMetadata = (payload: IQuotationPdfPayload): string =>
@@ -128,7 +147,7 @@ const renderHtml = (
     @font-face{font-family:NotoLatin;src:url(data:font/woff2;base64,${latinFont}) format('woff2');font-weight:400}
     ${styles}
   </style></head><body>
-    <table><thead><tr><th>מק״ט</th><th>תיאור מוצר</th><th>BTU</th><th>כמות</th><th>מחיר ליחידה</th><th>סה״כ מחיר</th></tr></thead><tbody>${renderSections(payload)}</tbody></table>
+    <table><thead><tr><th>מק״ט</th><th>תיאור מוצר</th><th>BTU</th><th>כמות</th><th>מחיר ליחידה</th><th>סה״כ מחיר</th></tr></thead><tbody>${renderQuotationSections(payload.sections)}</tbody></table>
     ${renderSummary(payload)}${renderTerms(payload)}${renderApproval(payload)}
     <div class="signature">בברכה: ${text(payload.issuerName)}<strong>${text(payload.company.name)}</strong></div>
   </body></html>`;
@@ -170,81 +189,16 @@ export const renderQuotationPdf = async (
     ),
     readFile(join(assets, 'quotation-pdf.css'), 'utf8'),
   ]);
-  signal.throwIfAborted();
-  const browser = await puppeteer.launch({
-    executablePath: process.env.CHROMIUM_EXECUTABLE_PATH ?? '/usr/bin/chromium',
-    args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
-    headless: true,
-    handleSIGINT: false,
-    handleSIGHUP: false,
-    handleSIGTERM: false,
-    timeout: 10 * TIME.SECOND_MS,
-  });
-  const child = browser.process();
-  const terminated = Promise.withResolvers<void>();
-  const logger = new TypedLogger('QuotationPdfRenderer');
-  const terminate = (): void => {
-    try {
-      child?.kill('SIGKILL');
-    } catch {
-      logger.warn({
-        message:
-          'Owned Chromium process was already unavailable during termination',
-      });
-    } finally {
-      terminated.resolve();
-    }
-  };
-  signal.addEventListener('abort', terminate, { once: true });
-  if (signal.aborted) {
-    terminate();
-  }
-
-  try {
-    signal.throwIfAborted();
-    const page = await browser.newPage();
-    page.setDefaultTimeout(10 * TIME.SECOND_MS);
-    await page.setRequestInterception(true);
-    page.on('request', (request) => request.abort());
-    await page.setContent(
-      renderHtml(
+  return renderPdfDocument(
+    {
+      html: renderHtml(
         payload,
         hebrewFont.toString('base64'),
         latinFont.toString('base64'),
         styles,
       ),
-    );
-    await page.evaluate('document.fonts.ready');
-    const pdf = await page.pdf({
-      timeout: 80 * TIME.SECOND_MS,
-      format: 'A4',
-      printBackground: true,
-      displayHeaderFooter: true,
-      headerTemplate: renderHeader(payload, logo.toString('base64')),
-      footerTemplate: '<span></span>',
-      margin: { top: '60mm', bottom: '12mm', left: '10mm', right: '10mm' },
-    });
-    if (pdf.length > WORKER.MAX_PDF_BYTES) {
-      throw new JobError(JOB_ERROR.RESULT_TOO_LARGE, false);
-    }
-
-    return {
-      pdfBase64: Buffer.from(pdf).toString('base64'),
-      contentType: WORKER.PDF_CONTENT_TYPE,
-    };
-  } finally {
-    try {
-      await Promise.race([browser.close(), terminated.promise]);
-    } catch {
-      if (!signal.aborted) {
-        terminate();
-      }
-
-      logger.warn({
-        message: 'Chromium cleanup failed; owned process termination requested',
-      });
-    } finally {
-      signal.removeEventListener('abort', terminate);
-    }
-  }
+      header: renderHeader(payload, logo.toString('base64')),
+    },
+    signal,
+  );
 };

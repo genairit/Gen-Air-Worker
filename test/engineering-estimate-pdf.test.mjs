@@ -103,3 +103,14 @@ test('proposal accepts a surcharge and the full quotation payment schedule', () 
     false,
   );
 });
+
+test('purchase bill PDF accepts lines without an estimated cost', () => {
+  const purchase = {
+    ...payload,
+    kind: 'purchase',
+    markedPlans: [],
+    lines: [{ ...payload.lines[0], unitPrice: null, total: null }],
+  };
+  assert.equal(isEstimatePdfPayload(purchase), true);
+  assert.equal(isEstimatePdfPayload({ ...purchase, kind: 'boq' }), false);
+});

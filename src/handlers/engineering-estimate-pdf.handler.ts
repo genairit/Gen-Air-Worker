@@ -56,6 +56,10 @@ const numberText = Joi.string()
   .max(24)
   .pattern(/^\d+(?:\.\d{1,6})?$/)
   .required();
+const quantityText = Joi.string()
+  .max(24)
+  .pattern(/^\d+(?:\.\d{1,8})?$/)
+  .required();
 const plan = Joi.object({
   areaName: label,
   mimeType: Joi.string()
@@ -74,7 +78,7 @@ const pdfLines = (price: Joi.StringSchema): Joi.ArraySchema =>
         sku: label,
         description: label,
         unit: label,
-        quantity: numberText,
+        quantity: quantityText,
         unitPrice: price,
         total: price,
       }),

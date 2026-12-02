@@ -114,3 +114,60 @@ test('purchase bill PDF accepts lines without an estimated cost', () => {
   assert.equal(isEstimatePdfPayload(purchase), true);
   assert.equal(isEstimatePdfPayload({ ...purchase, kind: 'boq' }), false);
 });
+
+test('purchase PDF endpoint accepts persisted DECIMAL(16, 8) quantities without rounding', async () => {
+  const quantities = [
+    '1.00000000',
+    '12.50000000',
+    '0.12345678',
+    '99999999.99999999',
+  ];
+  const purchase = {
+    ...payload,
+    kind: 'purchase',
+    markedPlans: [],
+    lines: quantities.map((quantity) => ({ ...payload.lines[0], quantity })),
+  };
+  const calls = [];
+  const controller = new WorkerController(
+    {},
+    { getOrThrow: () => 'test-token' },
+    {
+      renderEstimate: async (data) => {
+        calls.push(data);
+        return Buffer.from('%PDF-fixture');
+      },
+    },
+  );
+
+  const response = await controller.engineeringEstimatePdf(
+    'Bearer test-token',
+    purchase,
+  );
+  assert.equal(response.getHeaders().type, 'application/pdf');
+  assert.deepEqual(
+    calls[0].lines.map((line) => line.quantity),
+    quantities,
+  );
+});
+
+test('estimate PDF quantity validation still rejects invalid decimal inputs', () => {
+  const quantities = [
+    '0.123456789',
+    '-1.00000000',
+    'NaN',
+    'Infinity',
+    '1e8',
+    '1.2.3',
+  ];
+  for (const quantity of quantities) {
+    assert.equal(
+      isEstimatePdfPayload({
+        ...payload,
+        lines: [{ ...payload.lines[0], quantity }],
+      }),
+      false,
+      quantity,
+    );
+  }
+});
